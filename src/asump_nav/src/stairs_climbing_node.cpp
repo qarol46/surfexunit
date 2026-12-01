@@ -3,6 +3,8 @@
 #include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/imu.hpp>
 #include <geometry_msgs/msg/twist.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <std_srvs/srv/trigger.hpp>
 
 #include <cv_bridge/cv_bridge.hpp>
 #include <opencv2/opencv.hpp>
@@ -31,6 +33,14 @@ public:
         this->declare_parameter("canny_high", 70);         // Верхний порог Canny
         this->declare_parameter("angle_tolerance_deg", 25.0); // Допуск по углу для горизонтальности
 
+        // Управление подъёмом извне (mission_executor): нода ждёт сервис
+        // start, состояние публикует в state_topic (IDLE/SEARCHING/
+        // ALIGNING/CLIMBING/DONE). auto_start=true — старое поведение:
+        // поиск лестницы начинается сразу после старта ноды.
+        this->declare_parameter("auto_start", false);
+        this->declare_parameter("start_service_name", "/stair_climber/start");
+        this->declare_parameter("state_topic", "/stair_climber/state");
+
         // --- Подписчики ---
         image_sub_.subscribe(this, "/back_camera/image");
         depth_sub_.subscribe(this, "/back_camera/depth_image");
@@ -47,11 +57,27 @@ public:
         // --- Публикации ---
         cmd_vel_pub_ = this->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
         debug_img_pub_ = this->create_publisher<sensor_msgs::msg::Image>("/stair_climber/debug_image", 10);
+        state_pub_ = this->create_publisher<std_msgs::msg::String>(
+            this->get_parameter("state_topic").as_string(),
+            rclcpp::QoS(1).transient_local().reliable());
+
+        // --- Сервис старта подъёма ---
+        start_srv_ = this->create_service<std_srvs::srv::Trigger>(
+            this->get_parameter("start_service_name").as_string(),
+            std::bind(&StairClimberNode::startCallback, this,
+                      std::placeholders::_1, std::placeholders::_2));
 
         // --- Таймер управления (20 Hz) ---
         control_timer_ = this->create_wall_timer(50ms, std::bind(&StairClimberNode::controlLoop, this));
 
-        RCLCPP_INFO(this->get_logger(), "Stair Climber Node initialized. State: SEARCHING");
+        if (this->get_parameter("auto_start").as_bool()) {
+            setState(State::SEARCHING);
+        } else {
+            setState(State::IDLE);
+        }
+
+        RCLCPP_INFO(this->get_logger(), "Stair Climber Node initialized. State: %s",
+                    stateName(current_state_).c_str());
     }
 
     ~StairClimberNode() {
@@ -59,8 +85,8 @@ public:
     }
 
 private:
-    enum class State { SEARCHING, ALIGNING, CLIMBING, DONE };
-    State current_state_ = State::SEARCHING;
+    enum class State { IDLE, SEARCHING, ALIGNING, CLIMBING, DONE };
+    State current_state_ = State::IDLE;
 
     message_filters::Subscriber<sensor_msgs::msg::Image> image_sub_;
     message_filters::Subscriber<sensor_msgs::msg::Image> depth_sub_;
@@ -71,7 +97,48 @@ private:
 
     rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
     rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr debug_img_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr start_srv_;
     rclcpp::TimerBase::SharedPtr control_timer_;
+
+    static std::string stateName(State s) {
+        switch (s) {
+            case State::IDLE: return "IDLE";
+            case State::SEARCHING: return "SEARCHING";
+            case State::ALIGNING: return "ALIGNING";
+            case State::CLIMBING: return "CLIMBING";
+            case State::DONE: return "DONE";
+        }
+        return "UNKNOWN";
+    }
+
+    void setState(State s) {
+        if (s == current_state_) return;
+        current_state_ = s;
+        std_msgs::msg::String msg;
+        msg.data = stateName(s);
+        state_pub_->publish(msg);
+        RCLCPP_INFO(this->get_logger(), "State -> %s", msg.data.c_str());
+    }
+
+    void startCallback(const std_srvs::srv::Trigger::Request::SharedPtr /*req*/,
+                       std_srvs::srv::Trigger::Response::SharedPtr res) {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (current_state_ == State::SEARCHING ||
+            current_state_ == State::ALIGNING ||
+            current_state_ == State::CLIMBING) {
+            res->success = true;
+            res->message = "Climb already in progress: " + stateName(current_state_);
+            return;
+        }
+        // IDLE или DONE: сброс и новый подъём
+        climb_started_ = false;
+        stairs_detected_ = false;
+        last_flat_time_ = rclcpp::Time(0, 0, this->get_clock()->get_clock_type());
+        setState(State::SEARCHING);
+        res->success = true;
+        res->message = "Climb started";
+    }
 
     // Данные IMU
     double current_pitch_ = 0.0;
@@ -194,55 +261,58 @@ private:
         double speed = this->get_parameter("climb_speed").as_double();
 
         switch (current_state_) {
+            case State::IDLE:
+                // Ждём сервис start, скорости не публикуем
+                return;
+
             case State::SEARCHING:
                 if (stairs_detected_) {
-                    current_state_ = State::ALIGNING;
-                    RCLCPP_INFO(this->get_logger(), "State -> ALIGNING");
+                    setState(State::ALIGNING);
                 }
                 break;
 
             case State::ALIGNING:
                 if (!stairs_detected_) {
-                    current_state_ = State::SEARCHING;
+                    setState(State::SEARCHING);
                     break;
                 }
-                
+
                 cmd.angular.z = kp * (-detected_stair_angle_deg_ * M_PI / 180.0);
-                
+
                 if (abs(detected_stair_angle_deg_) < tol) {
                     cmd.angular.z = 0;
-                    current_state_ = State::CLIMBING;
-                    
+                    setState(State::CLIMBING);
+
                     start_pitch_ = current_pitch_;
                     climb_started_ = false;
                     last_flat_time_ = rclcpp::Time(0, 0, this->get_clock()->get_clock_type());
-                    RCLCPP_INFO(this->get_logger(), "Aligned! State -> CLIMBING. Baseline pitch: %.3f rad", start_pitch_);
+                    RCLCPP_INFO(this->get_logger(), "Aligned! Baseline pitch: %.3f rad", start_pitch_);
                 }
                 break;
 
             case State::CLIMBING:
                 cmd.linear.x = speed;
-                
+
                 if (!climb_started_ && abs(current_pitch_ - start_pitch_) > 0.05) {
                     climb_started_ = true;
                     climb_start_time_ = this->now();
                     last_flat_time_ = rclcpp::Time(0, 0, this->get_clock()->get_clock_type());
                     RCLCPP_INFO(this->get_logger(), "IMU: Actual climbing started (Pitch: %.3f rad)", current_pitch_);
                 }
-                
+
                 if (climb_started_) {
                     if (abs(current_pitch_ - start_pitch_) < 0.03) {
                         if (last_flat_time_.seconds() == 0) {
                             last_flat_time_ = this->now();
                             RCLCPP_INFO(this->get_logger(), "IMU: Pitch returned to baseline, starting flat timer...");
                         }
-                        
+
                         double time_since_start = (this->now() - climb_start_time_).seconds();
                         double time_flat = (this->now() - last_flat_time_).seconds();
-                        
+
                         if (time_since_start > 3.0 && time_flat > 1.0) {
-                            current_state_ = State::DONE;
-                            RCLCPP_INFO(this->get_logger(), "IMU: Reached the top! Pitch stable at %.3f rad for %.1f sec. State -> DONE", 
+                            setState(State::DONE);
+                            RCLCPP_INFO(this->get_logger(), "IMU: Reached the top! Pitch stable at %.3f rad for %.1f sec",
                                        current_pitch_, time_flat);
                         }
                     } else {

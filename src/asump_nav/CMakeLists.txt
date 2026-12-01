@@ -17,6 +17,7 @@ find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_sensor_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(std_srvs REQUIRED)
+find_package(std_msgs REQUIRED)
 find_package(asump_localization REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
@@ -43,12 +44,14 @@ ament_target_dependencies(path_follower_core
 
 add_executable(stair_climber_node src/stairs_climbing_node.cpp)
 ament_target_dependencies(stair_climber_node
-  rclcpp 
-  sensor_msgs 
-  geometry_msgs 
-  cv_bridge 
-  message_filters 
-  tf2 
+  rclcpp
+  sensor_msgs
+  geometry_msgs
+  std_msgs
+  std_srvs
+  cv_bridge
+  message_filters
+  tf2
   OpenCV
 )
 

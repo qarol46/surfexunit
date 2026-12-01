@@ -42,6 +42,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/InitializePose.srv"
   "srv/GetPathToPoint.srv"
   "srv/GetWaypoint.srv"
+  "srv/SetFloor.srv"
   DEPENDENCIES geometry_msgs nav_msgs
 )
 
@@ -135,6 +136,13 @@ target_link_libraries(pose_initializer_node "${cpp_typesupport_target}")
 
 install(TARGETS pose_initializer_node
   DESTINATION lib/${PROJECT_NAME}
+)
+
+# Python-нода floor_manager (без setup.py: чистый скрипт с shebang)
+install(PROGRAMS
+  scripts/floor_manager.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME floor_manager
 )
 
 ament_package()

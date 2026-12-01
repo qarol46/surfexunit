@@ -1,0 +1,7 @@
+# Запрос на смену этажа
+string floor_id        # идентификатор этажа: "floor_1", "floor_2", ...
+                       # (совпадает с каталогом карт maps/floors/<floor_id>)
+---
+bool success
+string message
+string active_floor    # этаж, ставший активным после вызова

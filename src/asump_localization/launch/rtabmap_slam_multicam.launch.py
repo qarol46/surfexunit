@@ -13,6 +13,7 @@ def launch_setup(context, *args, **kwargs):
 
     loc_str = LaunchConfiguration('localization').perform(context)
     localization = loc_str.lower() == 'true'
+    database_path = LaunchConfiguration('database_path').perform(context)
 
     asump_localization_dir = get_package_share_directory('asump_localization')
 
@@ -131,17 +132,6 @@ def launch_setup(context, *args, **kwargs):
             ],
         ))
 
-        nodes.append(Node(
-            package='map_tools',
-            executable='zones_publisher',
-            name='zones_publisher',
-            parameters=[
-                os.path.join(
-                    get_package_share_directory('map_tools'), 'config', 'zones_publisher.yaml'),
-                overrides,
-            ],
-        ))
-
         # --- Склейка RGB-D потоков обеих камер в одно сообщение RGBDImages ---
         nodes.append(Node(
             package='rtabmap_sync',
@@ -188,11 +178,15 @@ def launch_setup(context, *args, **kwargs):
     # -d удаляет базу при старте: только для маппинга!
     rtabmap_args = [] if localization else ['-d']
 
+    rtabmap_params = [rtabmap_params_file,
+                      loc_overrides if localization else overrides,
+                      {'database_path': database_path}]
+
     nodes.append(Node(
         package='rtabmap_slam',
         executable='rtabmap',
         output='screen',
-        parameters=[rtabmap_params_file, loc_overrides if localization else overrides],
+        parameters=rtabmap_params,
         remappings=rtabmap_remappings,
         arguments=rtabmap_args,
     ))
@@ -213,7 +207,7 @@ def launch_setup(context, *args, **kwargs):
                 'search_radius': 3.0,
                 'num_particles': 3000,
                 'map_from_file': True,
-                'map_file': os.path.join(asump_localization_dir, 'maps', 'auto_init_test_map.yaml'),
+                'map_file': os.path.join(asump_localization_dir, 'maps', 'asump_map.yaml'),
                 'auto_initialize': True,   # нода сама выстрелит один раз, когда будут готовы
                 'auto_area': 'charger',    # карта, скан и TF map->base_footprint
             }],
@@ -243,8 +237,13 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'localization',
-            default_value='true',
+            default_value='false',
             description='true = localization on existing map (no -d, no new nodes)'
+        ),
+        DeclareLaunchArgument(
+            'database_path',
+            default_value=os.path.expanduser('~/.ros/rtabmap.db'),
+            description='rtabmap database file (per-floor DBs for multi-floor)'
         ),
         OpaqueFunction(function=launch_setup)
     ])

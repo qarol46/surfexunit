@@ -88,18 +88,17 @@ def generate_launch_description():
         }.items()
     )
     
-    # Спавн робота рядом с зарядной станцией (центр станции (0, -2.5),
-    # расстояние ~2.24 м < 2.5 м), лицом к станции
+    # Спавн робота
     spawn_entity = Node(
         package='ros_gz_sim',
         executable='create',
         arguments=[
             '-topic', 'robot_description',
             '-name', 'asump0',
-            '-x', '1.85', #'-4.5', 
-            '-y', '-3.8', #'-8.5',
+            '-x', '1.5', #'-4.5', 
+            '-y', '-4.5', #'-8.5',
             '-z', '0.3',
-            '-Y', '0.96', #'-1.5708',
+            '-Y', '1.96', #'-1.5708',
             '-allow_renaming', 'false'
         ],
         output='screen'

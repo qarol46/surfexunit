@@ -3,12 +3,16 @@ zones_publisher:
     frame_id: map
     publish_rate: 1.0
 
+    # Активный этаж (идентификаторы совпадают с maps/floors/<floor_id>)
+    floor_id: "floor_1"
+    floors: ["floor_1"]
+
     charging_station:
       enabled: true
       name: "charging_station_1"
 
-      x: -2.5
-      y: 0.0
-      yaw: 0.0
-
-      radius: 2.5
+      floor_1:
+        x: -2.5
+        y: 0.0
+        yaw: 0.0
+        radius: 2.5

@@ -1,14 +1,6 @@
 import math
 
-import rclpy
-from rclpy.node import Node
-from rclpy.qos import (
-    DurabilityPolicy,
-    HistoryPolicy,
-    QoSProfile,
-    ReliabilityPolicy,
-)
-
+from asump_localization.srv import SetFloor
 from geometry_msgs.msg import (
     Point,
     Point32,
@@ -16,6 +8,16 @@ from geometry_msgs.msg import (
     PoseStamped,
     Quaternion,
 )
+import rclpy
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import (
+    DurabilityPolicy,
+    HistoryPolicy,
+    QoSProfile,
+    ReliabilityPolicy,
+)
+from std_msgs.msg import String
 from visualization_msgs.msg import Marker, MarkerArray
 
 
@@ -35,27 +37,44 @@ class ZonesPublisher(Node):
         self.declare_parameter('frame_id', 'map')
         self.declare_parameter('publish_rate', 1.0)
 
-        # Номер этажа: от него зависят координаты лестницы
-        self.declare_parameter('floor', 1)
+        # Активный этаж и список известных этажей. Идентификаторы совпадают
+        # с каталогами карт maps/floors/<floor_id> и аргументом floor:=
+        # лаунча rtabmap_localization_floor.launch.py.
+        self.declare_parameter('floor_id', 'floor_1')
+        self.declare_parameter('floors', ['floor_1'])
+        self.declare_parameter('set_floor_service', '/zones/set_floor')
 
         self.declare_parameter('charging_station.enabled', True)
         self.declare_parameter('charging_station.name', 'charging_station')
-        self.declare_parameter('charging_station.x', 0.0)
-        self.declare_parameter('charging_station.y', 0.0)
-        self.declare_parameter('charging_station.yaw', 0.0)
-        self.declare_parameter('charging_station.radius', 0.5)
 
         self.declare_parameter('stairs.enabled', True)
         self.declare_parameter('stairs.name', 'stairs')
-        self.declare_parameter('stairs.floor1.x', -2.5)
-        self.declare_parameter('stairs.floor1.y', 6.0)
-        self.declare_parameter('stairs.floor1.yaw', 0.0)
-        self.declare_parameter('stairs.floor2.x', 0.0)
-        self.declare_parameter('stairs.floor2.y', 0.0)
-        self.declare_parameter('stairs.floor2.yaw', 0.0)
+
+        # Координаты лестницы и зарядной станции задаются для каждого этажа
+        # отдельно: stairs.<floor_id>.x/y/yaw, charging_station.<floor_id>.*.
+        self.floors = [
+            f for f in self.get_parameter('floors').value if f
+        ]
+        if not self.floors:
+            self.floors = ['floor_1']
+        for fid in self.floors:
+            self.declare_parameter(f'stairs.{fid}.x', 0.0)
+            self.declare_parameter(f'stairs.{fid}.y', 0.0)
+            self.declare_parameter(f'stairs.{fid}.yaw', 0.0)
+            self.declare_parameter(f'charging_station.{fid}.x', 0.0)
+            self.declare_parameter(f'charging_station.{fid}.y', 0.0)
+            self.declare_parameter(f'charging_station.{fid}.yaw', 0.0)
+            self.declare_parameter(f'charging_station.{fid}.radius', 0.5)
+
+        self.floor_id = self.get_parameter('floor_id').value
+        if self.floor_id not in self.floors:
+            self.get_logger().warn(
+                f'Initial floor "{self.floor_id}" is not in floors list '
+                f'{self.floors}, zone coordinates may be missing')
 
         # Запретные зоны: список имён + полигон каждой зоны
-        # (плоский список вершин x1,y1,x2,y2,...)
+        # (плоский список вершин x1,y1,x2,y2,...). Общие для всех этажей —
+        # координаты должны быть заданы в системе map активного этажа.
         self.declare_parameter('no_go_zones.names', [''])
 
         qos_latched = QoSProfile(
@@ -89,6 +108,18 @@ class ZonesPublisher(Node):
             qos_latched,
         )
 
+        self.current_floor_pub = self.create_publisher(
+            String,
+            '/zones/current_floor',
+            qos_latched,
+        )
+
+        self.set_floor_srv = self.create_service(
+            SetFloor,
+            self.get_parameter('set_floor_service').value,
+            self.set_floor_callback,
+        )
+
         self.no_go_names = [
             n for n in self.get_parameter('no_go_zones.names').value if n
         ]
@@ -110,20 +141,75 @@ class ZonesPublisher(Node):
 
         # Сразу публикуем, чтобы RViz мог подхватить latched-сообщения.
         self.publish_zones()
+        self.publish_current_floor()
 
-        self.get_logger().info('Zones publisher started')
+        self.get_logger().info(
+            f'Zones publisher started, active floor: {self.floor_id}')
+
+    def set_floor_callback(self, request, response):
+        floor_id = request.floor_id.strip()
+        if not floor_id:
+            response.success = False
+            response.message = 'Empty floor_id'
+            return response
+
+        if floor_id == self.floor_id:
+            response.success = True
+            response.message = f'Already on floor {floor_id}'
+            response.active_floor = self.floor_id
+            return response
+
+        if floor_id not in self.floors:
+            response.success = False
+            response.message = (
+                f'Unknown floor "{floor_id}", known floors: {self.floors}')
+            return response
+
+        self.floor_id = floor_id
+        # Отражаем смену в параметрах, чтобы её было видно через ros2 param
+        self.set_parameters([
+            Parameter('floor_id', Parameter.Type.STRING, floor_id),
+        ])
+
+        self.publish_zones()
+        self.publish_current_floor()
+
+        self.get_logger().info(f'Switched to floor {floor_id}')
+        response.success = True
+        response.message = f'Switched to floor {floor_id}'
+        response.active_floor = floor_id
+        return response
+
+    def publish_current_floor(self):
+        msg = String()
+        msg.data = self.floor_id
+        self.current_floor_pub.publish(msg)
 
     def stairs_pose(self):
-        floor = self.get_parameter('floor').value
+        fid = self.floor_id
         try:
-            x = self.get_parameter(f'stairs.floor{floor}.x').value
-            y = self.get_parameter(f'stairs.floor{floor}.y').value
-            yaw = self.get_parameter(f'stairs.floor{floor}.yaw').value
+            x = self.get_parameter(f'stairs.{fid}.x').value
+            y = self.get_parameter(f'stairs.{fid}.y').value
+            yaw = self.get_parameter(f'stairs.{fid}.yaw').value
         except rclpy.exceptions.ParameterNotDeclaredException:
             self.get_logger().warn(
-                f'No stairs coordinates for floor {floor}, skipping')
+                f'No stairs coordinates for floor {fid}, skipping')
             return None
         return x, y, yaw
+
+    def charger_pose(self):
+        fid = self.floor_id
+        try:
+            x = self.get_parameter(f'charging_station.{fid}.x').value
+            y = self.get_parameter(f'charging_station.{fid}.y').value
+            yaw = self.get_parameter(f'charging_station.{fid}.yaw').value
+            radius = self.get_parameter(
+                f'charging_station.{fid}.radius').value
+        except rclpy.exceptions.ParameterNotDeclaredException:
+            self.get_logger().warn(
+                f'No charger coordinates for floor {fid}, skipping')
+            return None
+        return x, y, yaw, radius
 
     def publish_zones(self):
         frame_id = self.get_parameter('frame_id').value
@@ -142,10 +228,10 @@ class ZonesPublisher(Node):
         self.marker_pub.publish(marker_array)
 
     def publish_charger(self, frame_id, now, marker_array):
-        x = self.get_parameter('charging_station.x').value
-        y = self.get_parameter('charging_station.y').value
-        yaw = self.get_parameter('charging_station.yaw').value
-        radius = self.get_parameter('charging_station.radius').value
+        coords = self.charger_pose()
+        if coords is None:
+            return
+        x, y, yaw, radius = coords
 
         if radius <= 0.0:
             radius = 0.01
@@ -247,7 +333,8 @@ class ZonesPublisher(Node):
 
         marker_array.markers.append(marker)
 
-        # 2. Stairs pose (prior для pose_initializer)
+        # 2. Stairs pose (prior для pose_initializer и цель для
+        # mission_executor при смене этажа)
         pose_msg = PoseStamped()
         pose_msg.header.frame_id = frame_id
         pose_msg.header.stamp = now

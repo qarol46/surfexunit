@@ -26,35 +26,44 @@ zones_publisher:
     frame_id: map
     publish_rate: 1.0
 
+    # Активный этаж и список этажей. Идентификаторы совпадают с каталогами
+    # карт maps/floors/<floor_id> в asump_localization и с аргументом
+    # floor:= лаунча rtabmap_localization_floor.launch.py.
+    # Смена этажа в рантайме: сервис /zones/set_floor (SetFloor).
+    floor_id: "floor_1"
+    floors: ["floor_1", "floor_2"]
+
     charging_station:
       enabled: true
       name: "charging_station_1"
 
-      # Центр зарядной станции в системе координат map.
-      # В мире Gazebo станция стоит в (0.0, -2.5), пандусом на +x;
-      # ноль карты смещён относительно нуля мира: map_x = world_x - 2.51, map_y = world_y
-      # (определено по положению стен в new_warehouse_map.pgm).
-      x: -2.51
-      y: -2.5
-      yaw: 0.0
-
-      # Радиус зоны зарядки, метры
-      radius: 2.5
-
-    # Номер этажа: от него зависят координаты лестницы
-    # (1 = first_floor, 2 = second_floor)
-    floor: 1
+      # Центр зарядной станции этажа в системе координат map этого этажа.
+      # floor_1: в мире Gazebo станция стоит в (0.0, -2.5), пандусом на +x;
+      # ноль карты смещён относительно нуля мира: map_x = world_x - 2.51,
+      # map_y = world_y (определено по положению стен в new_warehouse_map.pgm).
+      floor_1:
+        x: -2.51
+        y: -2.5
+        yaw: 0.0
+        # Радиус зоны зарядки, метры
+        radius: 2.5
+      # TODO: подставить реальные координаты станции второго этажа
+      floor_2:
+        x: 0.0
+        y: 0.0
+        yaw: 0.0
+        radius: 2.5
 
     stairs:
       enabled: true
       name: "stairs"
       # TODO: подставить реальные координаты лестницы каждого этажа
-      # в системе координат map
-      floor1:
+      # в системе координат map соответствующего этажа
+      floor_1:
         x: 0.0
         y: 0.0
         yaw: 0.0
-      floor2:
+      floor_2:
         x: 0.0
         y: 0.0
         yaw: 0.0
