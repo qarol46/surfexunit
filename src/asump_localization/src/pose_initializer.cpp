@@ -1,4 +1,7 @@
 #include <rclcpp/rclcpp.hpp>
+#include <tf2_ros/buffer.h>
+#include <tf2_ros/transform_listener.h>
+#include <tf2/time.h>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
@@ -6,7 +9,11 @@
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
+#include <opencv2/imgcodecs.hpp>
 #include <Eigen/Dense>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
 #include <mutex>
 #include <memory>
 #include <string>
@@ -48,6 +55,19 @@ public:
         this->declare_parameter("beam_step", 3);
         this->declare_parameter("initialization_timeout_sec", 10.0);
 
+        // Карта из файла (nav2 map_server формат: .yaml + .pgm).
+        // Нужна, т.к. rtabmap не публикует /map, пока не появится TF
+        // map->odom: инициализатор должен работать независимо от rtabmap.
+        this->declare_parameter("map_from_file", false);
+        this->declare_parameter("map_file", "");
+
+        // Авто-инициализация при старте: нода сама один раз вызовет свой
+        // сервис, когда будут готовы карта, скан и TF map->base_frame.
+        // Отдельная вызывающая нода (initialize_pose_once) не нужна.
+        this->declare_parameter("auto_initialize", false);
+        this->declare_parameter("auto_area", "");        // charger | stairs | "" (глобальный поиск)
+        this->declare_parameter("base_frame", "base_footprint");
+
         // Радиус локальной области инициализации (вокруг ориентира:
         // зарядной станции, лестницы или явно заданной позы), метры
         this->declare_parameter("search_radius", 3.0);
@@ -71,13 +91,28 @@ public:
         beam_step_ = this->get_parameter("beam_step").as_int();
         initialization_timeout_sec_ = this->get_parameter("initialization_timeout_sec").as_double();
 
+        map_from_file_ = this->get_parameter("map_from_file").as_bool();
+        map_file_ = this->get_parameter("map_file").as_string();
+
         has_map_ = false;
         has_charger_pose_ = false;
         is_initializing_ = false;
 
-        map_sub_ = this->create_subscription<nav_msgs::msg::OccupancyGrid>(
-            map_topic_, rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable(),
-            std::bind(&ParticleFilterInitializer::map_callback, this, std::placeholders::_1));
+        if (map_from_file_) {
+            // Карта из файла грузится синхронно при старте — фильтр готов
+            // раньше, чем rtabmap догрузит базу и начнет публиковать /map.
+            if (loadMapFromFile(map_file_)) {
+                RCLCPP_INFO(get_logger(), "Map loaded from file: %s", map_file_.c_str());
+            } else {
+                RCLCPP_ERROR(get_logger(), "Failed to load map from file: %s — "
+                                           "проверьте путь и формат (map_saver PGM/YAML)",
+                              map_file_.c_str());
+            }
+        } else {
+            map_sub_ = this->create_subscription<nav_msgs::msg::OccupancyGrid>(
+                map_topic_, rclcpp::QoS(rclcpp::KeepLast(1)).transient_local().reliable(),
+                std::bind(&ParticleFilterInitializer::map_callback, this, std::placeholders::_1));
+        }
 
         scan_sub_ = this->create_subscription<sensor_msgs::msg::LaserScan>(
             scan_topic_, 10,
@@ -104,14 +139,120 @@ public:
             std::bind(&ParticleFilterInitializer::initialize_pose_callback, this,
                       std::placeholders::_1, std::placeholders::_2, std::placeholders::_3));
 
+        // TF-слушатель со своим потоком (конструктор без ноды).
+        tf_buffer_ = std::make_unique<tf2_ros::Buffer>(this->get_clock());
+        tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+
+        auto_initialize_ = this->get_parameter("auto_initialize").as_bool();
+        auto_area_ = this->get_parameter("auto_area").as_string();
+        base_frame_ = this->get_parameter("base_frame").as_string();
+
+        // Клиент на собственный сервис: авто-триггер идёт тем же путём,
+        // что и ручной вызов. fire-and-forget + колбэк, без блокировок.
+        auto_init_client_ = this->create_client<asump_localization::srv::InitializePose>(
+            "initialize_pose");
+
+        if (auto_initialize_) {
+            auto_init_timer_ = this->create_wall_timer(
+                std::chrono::milliseconds(500),
+                std::bind(&ParticleFilterInitializer::autoInitTick, this));
+        }
+
         RCLCPP_INFO(get_logger(), "=== SERVICE READY. Waiting for calls on /initialize_pose ===");
     }
 
 private:
+    // Загрузка карты в формате nav2 map_server: YAML (resolution/origin/image)
+    // + PGM, где черное (0) = препятствие, белое (255) = свободно, ~205 = unknown.
+    bool loadMapFromFile(const std::string& yaml_path)
+    {
+        std::ifstream fs(yaml_path);
+        if (!fs.good()) {
+            RCLCPP_ERROR(get_logger(), "Cannot open map yaml: %s", yaml_path.c_str());
+            return false;
+        }
+
+        double resolution = -1.0;
+        double origin_x = 0.0, origin_y = 0.0;
+        std::string image_file;
+
+        std::string line;
+        while (std::getline(fs, line)) {
+            std::istringstream iss(line);
+            std::string key;
+            if (!(iss >> key)) continue;
+            if (key == "resolution:") {
+                iss >> resolution;
+            } else if (key == "origin:") {
+                std::string rest;
+                std::getline(iss, rest);
+                std::replace(rest.begin(), rest.end(), '[', ' ');
+                std::replace(rest.begin(), rest.end(), ']', ' ');
+                std::replace(rest.begin(), rest.end(), ',', ' ');
+                std::istringstream vals(rest);
+                vals >> origin_x >> origin_y;
+            } else if (key == "image:") {
+                iss >> image_file;
+            }
+        }
+        fs.close();
+
+        if (resolution <= 0.0 || image_file.empty()) {
+            RCLCPP_ERROR(get_logger(), "Invalid map yaml (need resolution and image): %s",
+                         yaml_path.c_str());
+            return false;
+        }
+
+        // Путь к PGM относительно каталога yaml, если не абсолютный
+        std::string pgm_path = image_file;
+        if (pgm_path.front() != '/') {
+            const auto slash = yaml_path.find_last_of('/');
+            pgm_path = (slash == std::string::npos ? "" : yaml_path.substr(0, slash + 1)) + image_file;
+        }
+
+        cv::Mat img = cv::imread(pgm_path, cv::IMREAD_GRAYSCALE);
+        if (img.empty()) {
+            RCLCPP_ERROR(get_logger(), "Cannot read map image: %s", pgm_path.c_str());
+            return false;
+        }
+
+        map_info_.resolution = resolution;
+        map_info_.width = img.cols;
+        map_info_.height = img.rows;
+        map_info_.origin.position.x = origin_x;
+        map_info_.origin.position.y = origin_y;
+        map_info_.origin.position.z = 0.0;
+
+        // Тот же бинарный формат, что в map_callback: 255 = препятствие.
+        // map_saver пишет препятствие черным (0) -> порог 50 надежно
+        // отделяет его от unknown (~205) и свободного (255).
+        map_occupancy_ = cv::Mat(img.size(), CV_8UC1, cv::Scalar(0));
+        for (int y = 0; y < img.rows; ++y) {
+            for (int x = 0; x < img.cols; ++x) {
+                map_occupancy_.at<uchar>(y, x) = (img.at<uchar>(y, x) < 50) ? 255 : 0;
+            }
+        }
+
+        cv::Mat obstacles = 255 - map_occupancy_;
+        cv::distanceTransform(obstacles, dist_field_, cv::DIST_L2, cv::DIST_MASK_5);
+
+        RCLCPP_INFO(get_logger(), "File map: %dx%d, res=%.3f, origin=(%.2f, %.2f)",
+                    img.cols, img.rows, resolution, origin_x, origin_y);
+
+        has_map_ = true;
+        return true;
+    }
+
     void map_callback(const nav_msgs::msg::OccupancyGrid::SharedPtr msg)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        
+
+        if (map_from_file_) {
+            RCLCPP_INFO_ONCE(get_logger(),
+                "Map already loaded from file, ignoring /map topic messages.");
+            return;
+        }
+
         RCLCPP_INFO(get_logger(), "Received map: %dx%d, res=%.3f",
                     msg->info.width, msg->info.height, msg->info.resolution);
 
@@ -151,11 +292,53 @@ private:
         has_stairs_pose_ = true;
     }
 
+    // Авто-инициализация: вызывается таймером, пока не выстрелит один раз.
+    // Условия выстрела: карта загружена, скан есть, TF map->base_frame
+    // существует (иначе rtabmap дропнет /initialpose).
+    void autoInitTick()
+    {
+        if (!auto_initialize_ || auto_init_sent_)
+            return;
+
+        if (!has_map_ || !last_scan_)
+            return;
+
+        if (!tf_buffer_->canTransform("map", base_frame_, tf2::TimePointZero))
+            return;
+
+        auto request = std::make_shared<asump_localization::srv::InitializePose::Request>();
+        request->initial_guess.header.frame_id = auto_area_;
+        request->use_3d_refinement = false;
+
+        auto_init_sent_ = true;
+        RCLCPP_INFO(get_logger(), "Auto-initialize: triggering particle filter (area='%s')",
+                    auto_area_.c_str());
+
+        auto_init_client_->async_send_request(request,
+            [this](rclcpp::Client<asump_localization::srv::InitializePose>::SharedFuture future) {
+                bool ok = false;
+                try {
+                    auto resp = future.get();
+                    ok = resp && resp->success;
+                } catch (const std::exception& e) {
+                    RCLCPP_WARN(get_logger(), "Auto-initialize exception: %s", e.what());
+                }
+                if (!ok) {
+                    // Неудача (нет скана/позы ориентира/таймаут) — разрешаем повтор.
+                    RCLCPP_WARN(get_logger(), "Auto-initialize failed, will retry on next tick.");
+                    auto_init_sent_ = false;
+                } else {
+                    auto_init_timer_->cancel();  // инициализация завершена
+                }
+            });
+    }
+
     void initialize_pose_callback(
         const std::shared_ptr<rmw_request_id_t> request_header,
         const std::shared_ptr<asump_localization::srv::InitializePose::Request> request,
         std::shared_ptr<asump_localization::srv::InitializePose::Response> response)
     {
+        (void)request_header;  // не используется
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (is_initializing_) {
@@ -180,9 +363,9 @@ private:
             RCLCPP_WARN(get_logger(), "3D refinement is ignored in this 2D particle filter.");
         }
 
-        is_initializing_ = true;
-        RCLCPP_INFO(get_logger(), "Starting particle filter initialization...");
-
+        // ВАЖНО: флаг выставляем только после проверок seed-области ниже,
+        // иначе ранний return (например, нет позы зарядки) оставляет
+        // is_initializing_ == true навсегда и сервис больше не отвечает.
         double seed_x = 0, seed_y = 0, seed_theta = 0;
         bool has_seed = false;
 
@@ -231,6 +414,9 @@ private:
             RCLCPP_INFO(get_logger(), "No area specified, global search across whole map.");
         }
 
+        is_initializing_ = true;
+        RCLCPP_INFO(get_logger(), "Starting particle filter initialization...");
+
         initializeParticles(has_seed, seed_x, seed_y, seed_theta);
 
         auto start_time = std::chrono::steady_clock::now();
@@ -276,6 +462,9 @@ private:
         if (converged || iteration > 0) {
             // Publish pose
             geometry_msgs::msg::PoseWithCovarianceStamped pose_msg;
+            // Штамп this->now(): к моменту публикации часы симуляции уже идут
+            // (сканы идут). Штамп из скана давал экстраполяцию в прошлое: скан
+            // мог быть на ~0.1 с старше самой ранней записи в TF-буфере.
             pose_msg.header.stamp = this->now();
             pose_msg.header.frame_id = "map";
             pose_msg.pose.pose.position.x = final_x;
@@ -602,6 +791,14 @@ private:
     rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr initial_pose_pub_;
     rclcpp::Publisher<geometry_msgs::msg::PoseArray>::SharedPtr particles_pub_;
     rclcpp::Service<asump_localization::srv::InitializePose>::SharedPtr init_pose_srv_;
+    rclcpp::Client<asump_localization::srv::InitializePose>::SharedPtr auto_init_client_;
+    rclcpp::TimerBase::SharedPtr auto_init_timer_;
+    std::unique_ptr<tf2_ros::Buffer> tf_buffer_;
+    std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
+    bool auto_initialize_ = false;
+    bool auto_init_sent_ = false;
+    std::string auto_area_;
+    std::string base_frame_;
 
     nav_msgs::msg::MapMetaData map_info_;
     cv::Mat map_occupancy_;
@@ -627,6 +824,9 @@ private:
     std::mutex mutex_;
 
     // Parameters
+    bool map_from_file_ = false;
+    std::string map_file_;
+
     std::string map_topic_;
     std::string scan_topic_;
     std::string charger_pose_topic_;

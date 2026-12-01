@@ -11,6 +11,9 @@ def launch_setup(context, *args, **kwargs):
     use_rear_str = LaunchConfiguration('use_rear_camera').perform(context)
     use_rear_camera = use_rear_str.lower() == 'true'
 
+    loc_str = LaunchConfiguration('localization').perform(context)
+    localization = loc_str.lower() == 'true'
+
     asump_localization_dir = get_package_share_directory('asump_localization')
 
     rviz_config_file = os.path.join(asump_localization_dir, 'config', 'demo_robot_mapping.rviz')
@@ -23,6 +26,15 @@ def launch_setup(context, *args, **kwargs):
     # Переопределения поверх YAML (имеют приоритет)
     overrides = {
         'use_sim_time': True,
+    }
+
+    # Режим локализации: базу с картой НЕ удалять (без '-d'), не добавлять
+    # новые узлы в память, вся карта сразу в рабочей памяти (для relocalization
+    # и ProximityBySpace).
+    loc_overrides = {
+        'use_sim_time': True,
+        'Mem/IncrementalMemory': 'False',
+        'Mem/InitWMWithAllNodes': 'True',
     }
 
     nodes = []
@@ -119,13 +131,18 @@ def launch_setup(context, *args, **kwargs):
             ],
         ))
 
+        nodes.append(Node(
+            package='map_tools',
+            executable='zones_publisher',
+            name='zones_publisher',
+            parameters=[
+                os.path.join(
+                    get_package_share_directory('map_tools'), 'config', 'zones_publisher.yaml'),
+                overrides,
+            ],
+        ))
+
         # --- Склейка RGB-D потоков обеих камер в одно сообщение RGBDImages ---
-        # Бинарный rtabmap_ros собран без RTABMAP_SYNC_MULTI_RGBD, поэтому
-        # нода rtabmap не умеет синхронизировать 2 топика rgbd_image
-        # (rgbd_cameras=2 -> FATAL). rgbdx_sync синхронизирует их сам и
-        # публикует единый топик rgbd_images (принимается при rgbd_cameras=0).
-        # ВАЖНО: общий YAML сюда не передаём — в нём rgbd_cameras=0, а этой
-        # ноде нужно ровно 2 входа.
         nodes.append(Node(
             package='rtabmap_sync',
             executable='rgbdx_sync',
@@ -158,33 +175,49 @@ def launch_setup(context, *args, **kwargs):
         }],
     ))
 
-    # --- SLAM ---
-    # Две камеры: rtabmap подписан на единый топик rgbd_images
-    # (rtabmap_msgs/RGBDImages от rgbdx_sync, rgbd_cameras=0 в YAML).
-    # Одна камера: обычный топик rgbd_image (rgbd_cameras=1).
-    # ВАЖНО: для каждой камеры должен быть точный TF base_footprint ->
-    # оптический фрейм камеры.
+    # --- SLAM / локализация ---
     if use_rear_camera:
-        rtabmap_remappings = [
-            ('rgbd_images', '/rgbd_images'),
-        ]
+        rtabmap_remappings = [('rgbd_images', '/rgbd_images')]
     else:
-        rtabmap_remappings = [
-            ('rgbd_image', '/front_camera/rgbd_image'),
-        ]
+        rtabmap_remappings = [('rgbd_image', '/front_camera/rgbd_image')]
     rtabmap_remappings += [
         ('scan', '/scan'),
         ('odom', '/lidar_odometry'),
     ]
 
+    # -d удаляет базу при старте: только для маппинга!
+    rtabmap_args = [] if localization else ['-d']
+
     nodes.append(Node(
         package='rtabmap_slam',
         executable='rtabmap',
         output='screen',
-        parameters=[rtabmap_params_file, overrides],
+        parameters=[rtabmap_params_file, loc_overrides if localization else overrides],
         remappings=rtabmap_remappings,
-        arguments=['-d'],
+        arguments=rtabmap_args,
     ))
+
+    # --- Инициализация положения (только в режиме локализации) ---
+    if localization:
+        # Particle filter: скан vs картой ИЗ ФАЙЛА -> публикация грубой
+        # позы в /initialpose. Файловая карта нужна, т.к. rtabmap не
+        # публикует /map, пока нет TF map->odom.
+        nodes.append(Node(
+            package='asump_localization',
+            executable='pose_initializer_node',
+            name='pose_initializer',
+            output='screen',
+            parameters=[{
+                'use_sim_time': True,
+                'output_pose_topic': '/initialpose',   # топик, на который подписан rtabmap
+                'search_radius': 3.0,
+                'num_particles': 3000,
+                'map_from_file': True,
+                'map_file': os.path.join(asump_localization_dir, 'maps', 'auto_init_test_map.yaml'),
+                'auto_initialize': True,   # нода сама выстрелит один раз, когда будут готовы
+                'auto_area': 'charger',    # карта, скан и TF map->base_footprint
+            }],
+        ))
 
     nodes.append(Node(
         package='rviz2',
@@ -207,6 +240,11 @@ def generate_launch_description():
             'use_rear_camera',
             default_value='true',
             description='Use rear-facing depth camera if true (2-camera SLAM)'
+        ),
+        DeclareLaunchArgument(
+            'localization',
+            default_value='true',
+            description='true = localization on existing map (no -d, no new nodes)'
         ),
         OpaqueFunction(function=launch_setup)
     ])
