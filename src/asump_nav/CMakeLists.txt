@@ -130,14 +130,16 @@ target_include_directories(dock_controller_node PRIVATE ${OpenCV_INCLUDE_DIRS})
 
 ament_target_dependencies(dock_controller_node
   rclcpp
-  rclcpp_action
-  nav2_msgs
-  geometry_msgs
   sensor_msgs
+  geometry_msgs
+  std_msgs
   std_srvs
   cv_bridge
   tf2
   tf2_ros
+  tf2_geometry_msgs
+  message_filters
+  OpenCV
 )
 
 target_link_libraries(dock_controller_node ${OpenCV_LIBS})

@@ -1,701 +1,370 @@
-// Нода докования на зарядную станцию.
-//
-// Сервис std_srvs/Trigger "dock" запускает двухфазный заезд:
-//  1) подход: NavigateToPose (path_follower) в точку перед пандусом,
-//     робот встаёт задом к станции;
-//  2) серво-задание: реверс с выравниванием по полной позе ArUco-маркера
-//     (solvePnP: курс на маркер + доворот параллельно его плоскости),
-//     финиш — по падению показаний задних УЗ-датчиков ниже доли от
-//     базовой линии открытого пола (маркер вблизи выходит из кадра).
-
 #include <rclcpp/rclcpp.hpp>
-#include <rclcpp_action/rclcpp_action.hpp>
-
-#include <geometry_msgs/msg/pose_stamped.hpp>
-#include <geometry_msgs/msg/twist.hpp>
-#include <nav2_msgs/action/navigate_to_pose.hpp>
-#include <sensor_msgs/msg/camera_info.hpp>
 #include <sensor_msgs/msg/image.hpp>
-#include <sensor_msgs/msg/laser_scan.hpp>
+#include <sensor_msgs/msg/camera_info.hpp>
+#include <sensor_msgs/msg/imu.hpp>
+#include <geometry_msgs/msg/twist.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
-
 #include <cv_bridge/cv_bridge.hpp>
-#include <sensor_msgs/image_encodings.hpp>
+#include <opencv2/opencv.hpp>
 #include <opencv2/aruco.hpp>
-#include <opencv2/imgproc.hpp>
-#include <opencv2/calib3d.hpp>
-
-#include <tf2_ros/buffer.h>
-#include <tf2_ros/transform_listener.h>
-
-#include <atomic>
-#include <chrono>
-#include <cmath>
-#include <limits>
-#include <mutex>
-#include <string>
-#include <vector>
-
-namespace autonomous_navigation
-{
+#include <message_filters/subscriber.h>
+#include <message_filters/sync_policies/approximate_time.h>
+#include <message_filters/synchronizer.h>
+#include <tf2/LinearMath/Quaternion.h>
+#include <tf2/LinearMath/Matrix3x3.h>
 
 using namespace std::chrono_literals;
 
-class DockController : public rclcpp::Node
+class ChargingDockNode : public rclcpp::Node
 {
 public:
-  using NavigateToPose = nav2_msgs::action::NavigateToPose;
+    ChargingDockNode() : Node("charging_dock_node")
+    {
+        // --- Параметры (смягченные для стабильности) ---
+        this->declare_parameter("camera_image_topic", "/back_camera/image");
+        this->declare_parameter("camera_info_topic", "/back_camera/camera_info");
+        this->declare_parameter("state_topic", "/charging_dock/state");
+        this->declare_parameter("start_service_name", "/charging_dock/start");
+        
+        // Управление (движение ЗАДОМ)
+        this->declare_parameter("docking_speed", -2.25);      // м/с (медленнее для лучшей детекции)
+        this->declare_parameter("kp_lateral", 0.6);           // Коэфф. коррекции по X (бок)
+        this->declare_parameter("kp_angular", 1.2);           // Коэфф. коррекции по Yaw (угол)
+        this->declare_parameter("max_angular_speed", 0.4);    // рад/с
+        
+        // Допуски для перехода к прямому движению (выравниванию)
+        this->declare_parameter("align_x_tol_m", 0.10);       // м (10 см, было 5 см)
+        this->declare_parameter("align_yaw_tol_rad", 0.15);   // рад (~8.5 град, было 5.7)
+        this->declare_parameter("target_distance_m", 0.65);   // м (увеличено, чтобы маркер не вылезал из кадра)
+        
+        // Параметры IMU для детекции пандуса
+        this->declare_parameter("imu_pitch_threshold", 0.08); // рад (~4.5 град)
+        this->declare_parameter("imu_flat_tolerance", 0.03);  // рад
+        this->declare_parameter("flat_time_required", 1.0);   // сек
 
-  explicit DockController(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
-  : Node("dock_controller", options)
-  {
-    // Топики и имена
-    service_name_ = declare_parameter<std::string>("service_name", "dock");
-    action_name_ = declare_parameter<std::string>("action_name", "navigate_to_pose");
-    charger_pose_topic_ =
-      declare_parameter<std::string>("charger_pose_topic", "/zones/charger_pose");
-    image_topic_ = declare_parameter<std::string>("image_topic", "/back_camera/image");
-    camera_info_topic_ =
-      declare_parameter<std::string>("camera_info_topic", "/back_camera/camera_info");
-    us_left_topic_ = declare_parameter<std::string>("us_left_topic", "/us/back_left");
-    us_right_topic_ = declare_parameter<std::string>("us_right_topic", "/us/back_right");
-    cmd_vel_topic_ = declare_parameter<std::string>("cmd_vel_topic", "/cmd_vel");
-    debug_image_topic_ =
-      declare_parameter<std::string>("debug_image_topic", "/dock/debug_image");
-    standoff_goal_topic_ =
-      declare_parameter<std::string>("standoff_goal_topic", "/dock/standoff_goal");
+        // --- Инициализация ArUco ---
+        dictionary_ = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50);
+        detector_params_ = cv::aruco::DetectorParameters::create();
+        detector_params_->cornerRefinementMethod = cv::aruco::CORNER_REFINE_SUBPIX;
 
-    // Маркер
-    marker_id_ = declare_parameter<int>("marker_id", 0);
-    marker_size_ = declare_parameter<double>("marker_size", 0.2);
-    fallback_fx_ = declare_parameter<double>("fallback_fx", 466.0);
+        // --- Подписчики (синхронизация изображения и калибровки) ---
+        image_sub_.subscribe(this, this->get_parameter("camera_image_topic").as_string());
+        info_sub_.subscribe(this, this->get_parameter("camera_info_topic").as_string());
+        
+        using SyncPolicy = message_filters::sync_policies::ApproximateTime<
+            sensor_msgs::msg::Image, sensor_msgs::msg::CameraInfo>;
+        sync_ = std::make_shared<message_filters::Synchronizer<SyncPolicy>>(SyncPolicy(10), image_sub_, info_sub_);
+        sync_->registerCallback(&ChargingDockNode::syncCallback, this);
 
-    // Геометрия станции и точка предварительного подъезда
-    ramp_offset_ = declare_parameter<double>("ramp_offset", 1.084);
-    standoff_dist_ = declare_parameter<double>("standoff_dist", 0.8);
+        imu_sub_ = this->create_subscription<sensor_msgs::msg::Imu>(
+            "/imu/data", 10, std::bind(&ChargingDockNode::imuCallback, this, std::placeholders::_1));
 
-    // Таймауты подхода
-    charger_wait_timeout_ = declare_parameter<double>("charger_wait_timeout", 5.0);
-    nav_server_wait_timeout_ = declare_parameter<double>("nav_server_wait_timeout", 10.0);
-    nav_result_timeout_ = declare_parameter<double>("nav_result_timeout", 120.0);
+        // --- Публикации ---
+        cmd_vel_pub_ = this->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel", 10);
+        debug_img_pub_ = this->create_publisher<sensor_msgs::msg::Image>("/charging_dock/debug_image", 10);
+        state_pub_ = this->create_publisher<std_msgs::msg::String>(
+            this->get_parameter("state_topic").as_string(),
+            rclcpp::QoS(1).transient_local().reliable());
 
-    // Серво-фаза
-    servo_linear_vel_ = declare_parameter<double>("servo_linear_vel", 0.1);
-    servo_angular_gain_ = declare_parameter<double>("servo_angular_gain", 1.2);
-    servo_rate_ = declare_parameter<double>("servo_rate", 20.0);
-    servo_timeout_ = declare_parameter<double>("servo_timeout", 60.0);
-    marker_acquire_timeout_ = declare_parameter<double>("marker_acquire_timeout", 10.0);
-    marker_lost_timeout_ = declare_parameter<double>("marker_lost_timeout", 2.0);
-    marker_handoff_dist_ = declare_parameter<double>("marker_handoff_dist", 0.7);
-    // Выравнивание по полной позе маркера (solvePnP): курс на маркер +
-    // доворот параллельно его плоскости. false -> старый закон по пикселям.
-    use_marker_pose_ = declare_parameter<bool>("use_marker_pose", true);
-    servo_bearing_gain_ = declare_parameter<double>("servo_bearing_gain", 2.0);
-    servo_orient_gain_ = declare_parameter<double>("servo_orient_gain", 0.8);
-    servo_max_angular_vel_ = declare_parameter<double>("servo_max_angular_vel", 0.6);
-    // Задние УЗ направлены вниз-назад и на ровном полу стабильно видят землю
-    // (~0.2 м), поэтому абсолютные пороги должны быть ниже показаний пола,
-    // а финиш определяется относительно базовой линии, собранной в фазе
-    // маркера: стоп, когда us <= us_stop_ratio * baseline (луч маркера
-    // упёрся в башню/пандус). us_stop_distance — абсолютный "пол" финиша.
-    us_stop_distance_ = declare_parameter<double>("us_stop_distance", 0.07);
-    us_stop_ratio_ = declare_parameter<double>("us_stop_ratio", 0.65);
-    us_fallback_baseline_ = declare_parameter<double>("us_fallback_baseline", 0.22);
-    us_emergency_distance_ = declare_parameter<double>("us_emergency_distance", 0.08);
-    us_wait_timeout_ = declare_parameter<double>("us_wait_timeout", 3.0);
-    // Страховка финальной фазы: максимум реверса после потери маркера (по TF)
-    final_max_reverse_dist_ = declare_parameter<double>("final_max_reverse_dist", 0.8);
-    publish_debug_image_ = declare_parameter<bool>("publish_debug_image", true);
+        // --- Сервис старта ---
+        start_srv_ = this->create_service<std_srvs::srv::Trigger>(
+            this->get_parameter("start_service_name").as_string(),
+            std::bind(&ChargingDockNode::startCallback, this, std::placeholders::_1, std::placeholders::_2));
 
-    // Поиск маркера покачиванием на месте в начале серво-фазы
-    base_frame_ = declare_parameter<std::string>("base_frame", "base_footprint");
-    marker_search_enabled_ = declare_parameter<bool>("marker_search_enabled", true);
-    marker_search_angle_ = declare_parameter<double>("marker_search_angle", 0.52);
-    marker_search_angular_vel_ =
-      declare_parameter<double>("marker_search_angular_vel", 0.3);
+        // --- Таймер управления (20 Hz) ---
+        control_timer_ = this->create_wall_timer(50ms, std::bind(&ChargingDockNode::controlLoop, this));
 
-    cb_group_ = create_callback_group(rclcpp::CallbackGroupType::Reentrant);
-
-    tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
-    tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
-
-    cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>(cmd_vel_topic_, 10);
-    standoff_goal_pub_ =
-      create_publisher<geometry_msgs::msg::PoseStamped>(standoff_goal_topic_, 10);
-    if (publish_debug_image_) {
-      debug_img_pub_ = create_publisher<sensor_msgs::msg::Image>(debug_image_topic_, 1);
+        setState(State::IDLE);
+        RCLCPP_INFO(this->get_logger(), "Charging Dock Node initialized. State: %s", stateName(current_state_).c_str());
     }
 
-    nav_client_ = rclcpp_action::create_client<NavigateToPose>(this, action_name_, cb_group_);
-
-    rclcpp::SubscriptionOptions sub_opts;
-    sub_opts.callback_group = cb_group_;
-
-    charger_pose_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
-      charger_pose_topic_, rclcpp::QoS(10),
-      [this](const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        charger_pose_ = *msg;
-        have_charger_pose_ = true;
-      },
-      sub_opts);
-
-    image_sub_ = create_subscription<sensor_msgs::msg::Image>(
-      image_topic_, rclcpp::SensorDataQoS(),
-      [this](const sensor_msgs::msg::Image::SharedPtr msg) {
-        std::lock_guard<std::mutex> lk(mutex_);
-        last_image_ = msg;
-      },
-      sub_opts);
-
-    camera_info_sub_ = create_subscription<sensor_msgs::msg::CameraInfo>(
-      camera_info_topic_, rclcpp::QoS(10),
-      [this](const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
-        if (msg->k[0] <= 0.0) {
-          return;
-        }
-        std::lock_guard<std::mutex> lk(mutex_);
-        fx_ = msg->k[0];
-        if (!have_camera_info_) {
-          // Полная матрица камеры и дисторсия для solvePnP
-          camera_matrix_ = cv::Mat::eye(3, 3, CV_64F);
-          for (int i = 0; i < 9; ++i) {
-            camera_matrix_.at<double>(i / 3, i % 3) = msg->k[i];
-          }
-          dist_coeffs_ = cv::Mat::zeros(1, 5, CV_64F);
-          for (size_t i = 0; i < msg->d.size() && i < 5; ++i) {
-            dist_coeffs_.at<double>(0, static_cast<int>(i)) = msg->d[i];
-          }
-          have_camera_info_ = true;
-          RCLCPP_INFO(
-            get_logger(), "Camera info received: fx=%.1f, cx=%.1f, cy=%.1f",
-            msg->k[0], msg->k[2], msg->k[5]);
-        }
-      },
-      sub_opts);
-
-    us_left_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
-      us_left_topic_, rclcpp::SensorDataQoS(),
-      [this](const sensor_msgs::msg::LaserScan::SharedPtr msg) { on_us(msg, 0); },
-      sub_opts);
-    us_right_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
-      us_right_topic_, rclcpp::SensorDataQoS(),
-      [this](const sensor_msgs::msg::LaserScan::SharedPtr msg) { on_us(msg, 1); },
-      sub_opts);
-
-    dock_srv_ = create_service<std_srvs::srv::Trigger>(
-      service_name_,
-      [this](
-        const std::shared_ptr<std_srvs::srv::Trigger::Request>,
-        std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
-        on_dock_request(response);
-      },
-      rclcpp::ServicesQoS(), cb_group_);
-
-    RCLCPP_INFO(get_logger(), "Dock controller ready: service /%s", service_name_.c_str());
-  }
+    ~ChargingDockNode() {
+        stopRobot();
+    }
 
 private:
-  // Минимальная валидная дальность одного УЗ-датчика
-  void on_us(const sensor_msgs::msg::LaserScan::SharedPtr & msg, size_t idx)
-  {
-    float best = std::numeric_limits<float>::infinity();
-    for (const float r : msg->ranges) {
-      if (std::isfinite(r) && r >= msg->range_min && r <= msg->range_max) {
-        best = std::min(best, r);
-      }
+    enum class State { IDLE, SEARCHING, ALIGNING, DOCKING, DONE };
+    State current_state_ = State::IDLE;
+
+    message_filters::Subscriber<sensor_msgs::msg::Image> image_sub_;
+    message_filters::Subscriber<sensor_msgs::msg::CameraInfo> info_sub_;
+    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
+    std::shared_ptr<message_filters::Synchronizer<
+        message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::Image, sensor_msgs::msg::CameraInfo>>> sync_;
+        
+    rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr debug_img_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr state_pub_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr start_srv_;
+    rclcpp::TimerBase::SharedPtr control_timer_;
+
+    cv::Ptr<cv::aruco::Dictionary> dictionary_;
+    cv::Ptr<cv::aruco::DetectorParameters> detector_params_;
+    cv::Mat camera_matrix_;
+    cv::Mat dist_coeffs_;
+
+    std::mutex data_mutex_;
+    
+    // Данные IMU
+    double current_pitch_ = 0.0;
+    double start_pitch_ = 0.0;
+    bool ramp_detected_ = false;
+    rclcpp::Time ramp_start_time_;
+    rclcpp::Time last_flat_time_;
+
+    // Данные ArUco
+    bool marker_detected_ = false;
+    double marker_x_ = 0.0;      // Боковое смещение (м)
+    double marker_z_ = 0.0;      // Расстояние до маркера (м)
+    double marker_yaw_ = 0.0;    // Угол отклонения (рад)
+    
+    // Защита от потери маркера (гистерезис)
+    int missed_frames_count_ = 0;
+    const int MAX_MISSED_FRAMES = 10; // ~0.25 секунды при 20 Hz
+
+    static std::string stateName(State s) {
+        switch (s) {
+            case State::IDLE: return "IDLE";
+            case State::SEARCHING: return "SEARCHING";
+            case State::ALIGNING: return "ALIGNING";
+            case State::DOCKING: return "DOCKING";
+            case State::DONE: return "DONE";
+        }
+        return "UNKNOWN";
     }
-    std::lock_guard<std::mutex> lk(mutex_);
-    us_range_[idx] = best;
-    us_stamp_[idx] = now();
-  }
 
-  double min_us_range() const
-  {
-    std::lock_guard<std::mutex> lk(mutex_);
-    return static_cast<double>(std::min(us_range_[0], us_range_[1]));
-  }
+    void setState(State s) {
+        if (s == current_state_) return;
+        current_state_ = s;
+        std_msgs::msg::String msg;
+        msg.data = stateName(s);
+        state_pub_->publish(msg);
+        RCLCPP_INFO(this->get_logger(), "State -> %s", msg.data.c_str());
 
-  static double yaw_from_quat(const geometry_msgs::msg::Quaternion & q)
-  {
-    return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
-  }
-
-  static double normalize_angle(double a)
-  {
-    while (a > M_PI) {a -= 2.0 * M_PI;}
-    while (a < -M_PI) {a += 2.0 * M_PI;}
-    return a;
-  }
-
-  // Текущий yaw робота в фиксированной рамке (для отслеживания покачивания)
-  bool current_yaw(const std::string & fixed_frame, double & yaw)
-  {
-    double x, y;
-    return current_pose(fixed_frame, x, y, yaw);
-  }
-
-  // Текущие x, y, yaw робота в фиксированной рамке
-  bool current_pose(const std::string & fixed_frame, double & x, double & y, double & yaw)
-  {
-    try {
-      const auto tf = tf_buffer_->lookupTransform(fixed_frame, base_frame_, tf2::TimePointZero);
-      x = tf.transform.translation.x;
-      y = tf.transform.translation.y;
-      yaw = yaw_from_quat(tf.transform.rotation);
-      return true;
-    } catch (const tf2::TransformException & e) {
-      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "TF lookup: %s", e.what());
-      return false;
+        if (s == State::DOCKING) {
+            start_pitch_ = current_pitch_;
+            ramp_detected_ = false;
+            last_flat_time_ = rclcpp::Time(0, 0, this->get_clock()->get_clock_type());
+            RCLCPP_INFO(this->get_logger(), "Docking started. Baseline pitch: %.3f rad", start_pitch_);
+        }
     }
-  }
 
-  void stop_robot()
-  {
-    geometry_msgs::msg::Twist stop;
-    cmd_vel_pub_->publish(stop);
-  }
-
-  void on_dock_request(const std::shared_ptr<std_srvs::srv::Trigger::Response> & response)
-  {
-    bool expected = false;
-    if (!active_.compare_exchange_strong(expected, true)) {
-      response->success = false;
-      response->message = "docking already in progress";
-      return;
+    void startCallback(const std_srvs::srv::Trigger::Request::SharedPtr /*req*/,
+                       std_srvs::srv::Trigger::Response::SharedPtr res) {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (current_state_ == State::ALIGNING || current_state_ == State::DOCKING) {
+            res->success = true;
+            res->message = "Docking already in progress: " + stateName(current_state_);
+            return;
+        }
+        
+        marker_detected_ = false;
+        ramp_detected_ = false;
+        missed_frames_count_ = 0;
+        last_flat_time_ = rclcpp::Time(0, 0, this->get_clock()->get_clock_type());
+        setState(State::SEARCHING);
+        res->success = true;
+        res->message = "Docking sequence started";
     }
-    std::string message;
-    response->success = execute_docking(message);
-    response->message = message;
-    stop_robot();
-    active_ = false;
-  }
 
-  bool execute_docking(std::string & message)
-  {
-    // --- Фаза 0: поза зарядной станции (map frame) ---
-    geometry_msgs::msg::PoseStamped charger;
+    void imuCallback(const sensor_msgs::msg::Imu::SharedPtr msg) {
+        tf2::Quaternion q(msg->orientation.x, msg->orientation.y, msg->orientation.z, msg->orientation.w);
+        tf2::Matrix3x3 m(q);
+        double roll, pitch, yaw;
+        m.getRPY(roll, pitch, yaw);
+        
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        current_pitch_ = pitch;
+    }
+
+    void syncCallback(const sensor_msgs::msg::Image::ConstSharedPtr& rgb_msg,
+                      const sensor_msgs::msg::CameraInfo::ConstSharedPtr& info_msg)
     {
-      const auto deadline = now() + rclcpp::Duration::from_seconds(charger_wait_timeout_);
-      while (rclcpp::ok()) {
-        {
-          std::lock_guard<std::mutex> lk(mutex_);
-          if (have_charger_pose_) {
-            charger = charger_pose_;
-            break;
-          }
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        if (current_state_ == State::DONE) return;
+
+        if (camera_matrix_.empty()) {
+            camera_matrix_ = cv::Mat(3, 3, CV_64F, const_cast<double*>(info_msg->k.data()));
+            dist_coeffs_ = cv::Mat(1, 5, CV_64F, const_cast<double*>(info_msg->d.data()));
         }
-        if (now() > deadline) {
-          message = "no charger pose on " + charger_pose_topic_;
-          return false;
-        }
-        rclcpp::sleep_for(50ms);
-      }
-    }
 
-    // Точка подъезда: за пандусом, задом к станции (робот смотрит ОТ станции).
-    // yaw позы зарядки — направление от башни к пандусу.
-    const double yaw = yaw_from_quat(charger.pose.orientation);
-    // path_planner и path_follower считают единичный кватернион (yaw ≈ 0)
-    // признаком «ориентация не задана» и пропускают финальный доворот.
-    // Поэтому почти нулевой yaw заменяем малым ненулевым (0.01 рад ≈ 0.6°,
-    // в пределах goal_yaw_tolerance), чтобы доворот задом к станции выполнялся.
-    double goal_yaw = yaw;
-    if (std::abs(goal_yaw) < 1e-3) {
-      goal_yaw = 0.01;
-    }
-    const double off = ramp_offset_ + standoff_dist_;
-    geometry_msgs::msg::PoseStamped standoff;
-    standoff.header.frame_id = charger.header.frame_id;
-    standoff.header.stamp = now();
-    standoff.pose.position.x = charger.pose.position.x + off * std::cos(yaw);
-    standoff.pose.position.y = charger.pose.position.y + off * std::sin(yaw);
-    standoff.pose.position.z = 0.0;
-    standoff.pose.orientation.x = 0.0;
-    standoff.pose.orientation.y = 0.0;
-    standoff.pose.orientation.z = std::sin(goal_yaw / 2.0);
-    standoff.pose.orientation.w = std::cos(goal_yaw / 2.0);
-
-    standoff_goal_pub_->publish(standoff);
-
-    RCLCPP_INFO(
-      get_logger(), "Docking: approach to standoff (%.2f, %.2f), yaw %.2f",
-      standoff.pose.position.x, standoff.pose.position.y, goal_yaw);
-
-    // --- Фаза 1: подход через path_follower (action navigate_to_pose) ---
-    if (!nav_client_->wait_for_action_server(
-          std::chrono::duration<double>(nav_server_wait_timeout_))) {
-      message = "navigate_to_pose action server not available";
-      return false;
-    }
-
-    NavigateToPose::Goal goal;
-    goal.pose = standoff;
-    auto goal_handle_future = nav_client_->async_send_goal(goal);
-    if (goal_handle_future.wait_for(std::chrono::duration<double>(nav_server_wait_timeout_)) !=
-        std::future_status::ready) {
-      message = "send goal timeout";
-      return false;
-    }
-    auto goal_handle = goal_handle_future.get();
-    if (!goal_handle) {
-      message = "approach goal rejected";
-      return false;
-    }
-    auto result_future = nav_client_->async_get_result(goal_handle);
-    if (result_future.wait_for(std::chrono::duration<double>(nav_result_timeout_)) !=
-        std::future_status::ready) {
-      nav_client_->async_cancel_goal(goal_handle);
-      message = "approach timeout";
-      return false;
-    }
-    auto result = result_future.get();
-    if (result.code != rclcpp_action::ResultCode::SUCCEEDED) {
-      message = "approach failed (action aborted/canceled)";
-      return false;
-    }
-
-    RCLCPP_INFO(get_logger(), "Docking: standoff reached, starting visual servoing");
-
-    // --- Фаза 2: серво-заезд реверсом по маркеру, финиш по УЗ ---
-    return servo_reverse(message, charger.header.frame_id);
-  }
-
-  bool servo_reverse(std::string & message, const std::string & fixed_frame)
-  {
-    enum class Phase { MARKER, FINAL };
-    Phase phase = Phase::MARKER;
-
-    const auto start = now();
-    const auto marker_wait_start = now();
-    auto last_seen = now();
-    bool ever_seen = false;
-    auto final_phase_start = start;
-
-    // Состояние поискового покачивания (пока маркер ни разу не найден)
-    bool search_initialized = false;
-    double search_start_yaw = 0.0;
-    double search_dir = 1.0;
-
-    // Базовая линия задних УЗ на открытом полу (собирается в фазе маркера)
-    double us_baseline = 0.0;
-
-    // Поза входа в финальную фазу (страховка по дистанции реверса)
-    bool have_final_start = false;
-    double final_start_x = 0.0, final_start_y = 0.0;
-
-    rclcpp::Rate rate(servo_rate_);
-    while (rclcpp::ok()) {
-      if (now() - start > rclcpp::Duration::from_seconds(servo_timeout_)) {
-        message = "servoing timeout";
-        return false;
-      }
-
-      // Аварийная близость препятствия сзади
-      const double us = min_us_range();
-      if (us < us_emergency_distance_) {
-        message = "emergency stop: rear obstacle too close";
-        return false;
-      }
-
-      // Базовая линия УЗ на открытом полу: задние датчики смотрят вниз-назад
-      // и вне станции стабильно видят землю (~0.2 м). Берём максимум за фазу
-      // маркера — просадки от пандуса/башни в базу не должны попадать.
-      if (phase == Phase::MARKER && std::isfinite(us) && us < 1.0) {
-        us_baseline = std::max(us_baseline, us);
-      }
-
-      // Детекция маркера на последнем кадре
-      sensor_msgs::msg::Image::SharedPtr img_msg;
-      double fx = fallback_fx_;
-      {
-        std::lock_guard<std::mutex> lk(mutex_);
-        img_msg = last_image_;
-        fx = fx_;
-      }
-
-      bool detected = false;
-      bool pose_ok = false;
-      double err = 0.0;
-      double bearing = 0.0;  // азимут маркера в кадре камеры, рад
-      double orient = 0.0;   // поворот нормали маркера относительно оси камеры, рад
-      double marker_dist = std::numeric_limits<double>::infinity();
-      cv::Vec3d rvec, tvec;
-      cv::Mat cam_K, cam_D;
-
-      if (img_msg) {
-        cv::Mat gray;
         try {
-          cv::Mat img = cv_bridge::toCvCopy(img_msg, sensor_msgs::image_encodings::RGB8)->image;
-          cv::cvtColor(img, gray, cv::COLOR_RGB2GRAY);
-        } catch (const cv_bridge::Exception & e) {
-          RCLCPP_WARN_THROTTLE(
-            get_logger(), *get_clock(), 2000, "cv_bridge: %s", e.what());
-          rate.sleep();
-          continue;
-        }
+            cv_bridge::CvImagePtr cv_rgb = cv_bridge::toCvCopy(rgb_msg, sensor_msgs::image_encodings::BGR8);
+            cv::Mat debug_img = cv_rgb->image.clone();
 
-        std::vector<int> ids;
-        std::vector<std::vector<cv::Point2f>> corners, rejected;
-        cv::aruco::detectMarkers(gray, aruco_dict_, corners, ids, aruco_params_);
+            std::vector<int> markerIds;
+            std::vector<std::vector<cv::Point2f>> markerCorners;
+            
+            // 1. Детекция маркеров
+            cv::aruco::detectMarkers(debug_img, dictionary_, markerCorners, markerIds, detector_params_);
 
-        size_t idx = ids.size();
-        for (size_t i = 0; i < ids.size(); ++i) {
-          if (ids[i] == marker_id_) {
-            idx = i;
-            break;
-          }
-        }
+            marker_detected_ = false;
 
-        if (idx < ids.size()) {
-          const auto & c = corners[idx];
-          double cx = 0.0, width_sum = 0.0;
-          for (int k = 0; k < 4; ++k) {
-            cx += c[k].x;
-            width_sum += cv::norm(c[k] - c[(k + 1) % 4]);
-          }
-          cx /= 4.0;
-          const double px_width = width_sum / 4.0;
-          err = (cx - gray.cols / 2.0) / (gray.cols / 2.0);
-          marker_dist = fx * marker_size_ / px_width;
-          detected = true;
+            // 2. Если маркеры найдены, ищем наш (ID 0)
+            if (!markerIds.empty()) {
+                for (size_t i = 0; i < markerIds.size(); i++) {
+                    if (markerIds[i] == 0) { // Ищем именно ID 0, как в SDF
+                        std::vector<cv::Vec3d> rvecs, tvecs;
+                        // 3. Оценка позы (размер маркера 0.2 м, как в SDF)
+                        cv::aruco::estimatePoseSingleMarkers(markerCorners, 0.2, camera_matrix_, dist_coeffs_, rvecs, tvecs);
+                        
+                        // Отрисовка маркеров для отладки (безопасно для всех версий OpenCV 4.x)
+                        cv::aruco::drawDetectedMarkers(debug_img, markerCorners, markerIds);
 
-          // Полная поза маркера (solvePnP): даёт и азимут, и поворот
-          // нормали маркера относительно оси камеры — для выравнивания
-          // параллельно плоскости маркера, а не только по смещению в кадре.
-          if (use_marker_pose_) {
-            {
-              std::lock_guard<std::mutex> lk(mutex_);
-              if (have_camera_info_) {
-                cam_K = camera_matrix_.clone();
-                cam_D = dist_coeffs_.clone();
-              }
+                        // tvec[0] = X (влево/вправо), tvec[2] = Z (вглубь камеры)
+                        marker_x_ = tvecs[i][0];
+                        marker_z_ = tvecs[i][2];
+                        
+                        // Вычисление Yaw из вектора вращения
+                        cv::Mat rot_mat;
+                        cv::Rodrigues(rvecs[i], rot_mat);
+                        tf2::Matrix3x3 tf_rot_mat(
+                            rot_mat.at<double>(0,0), rot_mat.at<double>(0,1), rot_mat.at<double>(0,2),
+                            rot_mat.at<double>(1,0), rot_mat.at<double>(1,1), rot_mat.at<double>(1,2),
+                            rot_mat.at<double>(2,0), rot_mat.at<double>(2,1), rot_mat.at<double>(2,2)
+                        );
+                        double roll, pitch, yaw;
+                        tf_rot_mat.getRPY(roll, pitch, yaw);
+                        marker_yaw_ = yaw;
+                        
+                        marker_detected_ = true;
+                        break; 
+                    }
+                }
             }
-            if (cam_K.empty()) {
-              // Нет camera_info: приближённая модель по fallback_fx
-              cam_K = cv::Mat::eye(3, 3, CV_64F);
-              cam_K.at<double>(0, 0) = fx;
-              cam_K.at<double>(1, 1) = fx;
-              cam_K.at<double>(0, 2) = gray.cols / 2.0;
-              cam_K.at<double>(1, 2) = gray.rows / 2.0;
-              cam_D = cv::Mat::zeros(1, 5, CV_64F);
-            }
-            const float s = static_cast<float>(marker_size_ / 2.0);
-            // Порядок точек совпадает с порядком углов detectMarkers:
-            // левый-верхний, правый-верхний, правый-нижний, левый-нижний
-            // (ось y маркера вверх, z — нормаль наружу).
-            const std::vector<cv::Point3f> obj = {
-              {-s, s, 0.0f}, {s, s, 0.0f}, {s, -s, 0.0f}, {-s, -s, 0.0f}};
-            if (cv::solvePnP(
-                  obj, c, cam_K, cam_D, rvec, tvec, false, cv::SOLVEPNP_IPPE_SQUARE)) {
-              cv::Mat R;
-              cv::Rodrigues(rvec, R);
-              // Нормаль маркера (его ось z) в системе камеры
-              const double nx = R.at<double>(0, 2);
-              const double nz = R.at<double>(2, 2);
-              bearing = std::atan2(tvec[0], tvec[2]);
-              // 0, когда камера смотрит на маркер строго в лоб (n = (0,0,-1))
-              orient = std::atan2(nx, -nz);
-              marker_dist = cv::norm(tvec);
-              pose_ok = true;
-            }
-          }
-        }
 
-        if (publish_debug_image_ && debug_img_pub_) {
-          cv::Mat dbg;
-          cv::cvtColor(gray, dbg, cv::COLOR_GRAY2RGB);
-          if (!ids.empty()) {
-            cv::aruco::drawDetectedMarkers(dbg, corners, ids);
-          }
-          if (pose_ok) {
-            cv::drawFrameAxes(dbg, cam_K, cam_D, rvec, tvec, marker_size_ * 0.5);
-          }
-          auto out = cv_bridge::CvImage(
-            img_msg->header, sensor_msgs::image_encodings::RGB8, dbg);
-          debug_img_pub_->publish(*out.toImageMsg());
-        }
-      }
-
-      geometry_msgs::msg::Twist cmd;
-
-      if (phase == Phase::MARKER) {
-        if (detected) {
-          ever_seen = true;
-          last_seen = now();
-          if (marker_dist <= marker_handoff_dist_) {
-            phase = Phase::FINAL;
-            final_phase_start = now();
-            double yaw_unused = 0.0;
-            have_final_start =
-              current_pose(fixed_frame, final_start_x, final_start_y, yaw_unused);
-            RCLCPP_INFO(
-              get_logger(), "Docking: marker at %.2f m, switching to final approach",
-              marker_dist);
-            rate.sleep();
-            continue;
-          }
-          if (pose_ok) {
-            // Выравнивание по полной позе маркера:
-            //  - bearing: курс на маркер (задняя камера: маркер правее в
-            //    кадре = маркер левее по борту -> корму влево, т.е. знак
-            //    bearing-члена отрицательный);
-            //  - orient: доворот параллельно плоскости маркера (0, когда
-            //    камера смотрит на маркер в лоб).
-            const double omega = -servo_bearing_gain_ * bearing +
-                                 servo_orient_gain_ * orient;
-            cmd.linear.x = -servo_linear_vel_;
-            cmd.angular.z =
-              std::clamp(omega, -servo_max_angular_vel_, servo_max_angular_vel_);
-          } else {
-            // Fallback: P-регулятор по пиксельному смещению маркера в кадре
-            // (знак тот же, что у bearing-члена: задняя камера зеркалит).
-            cmd.linear.x = -servo_linear_vel_;
-            cmd.angular.z = std::clamp(
-              -servo_angular_gain_ * err,
-              -servo_max_angular_vel_, servo_max_angular_vel_);
-          }
-        } else {
-          if (!ever_seen) {
-            if (now() - marker_wait_start >
-                rclcpp::Duration::from_seconds(marker_acquire_timeout_)) {
-              message = "aruco marker not visible from standoff";
-              return false;
+            // Публикация отладочного изображения
+            if (marker_detected_) {
+                cv::putText(debug_img, "Marker ID: 0", cv::Point(20, 40), cv::FONT_HERSHEY_SIMPLEX, 0.7, cv::Scalar(0, 255, 0), 2);
+                cv::putText(debug_img, "X: " + std::to_string(marker_x_).substr(0,4) + " Z: " + std::to_string(marker_z_).substr(0,4), 
+                            cv::Point(20, 70), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 255), 2);
             }
-            // Маркера ещё не видно — поисковое покачивание на месте
-            // ±marker_search_angle, чтобы захватить маркер задней камерой.
-            // При недоступном TF — прежний медленный реверс "вслепую".
-            double cy = 0.0;
-            if (marker_search_enabled_ && current_yaw(fixed_frame, cy)) {
-              if (!search_initialized) {
-                search_start_yaw = cy;
-                search_initialized = true;
-                RCLCPP_INFO(
-                  get_logger(),
-                  "Docking: marker not visible, sweeping +/-%.0f deg to find it",
-                  marker_search_angle_ * 180.0 / M_PI);
-              }
-              const double delta = normalize_angle(cy - search_start_yaw);
-              if (delta >= marker_search_angle_) {
-                search_dir = -1.0;
-              } else if (delta <= -marker_search_angle_) {
-                search_dir = 1.0;
-              }
-              cmd.angular.z = search_dir * marker_search_angular_vel_;
-            } else {
-              cmd.linear.x = -servo_linear_vel_;
-            }
-          } else if (now() - last_seen >
-                     rclcpp::Duration::from_seconds(marker_lost_timeout_)) {
-            message = "aruco marker lost during approach";
-            return false;
-          }
-        }
-      } else {  // Phase::FINAL
-        // Финиш: прямой реверс, пока показания задних УЗ не упадут ниже
-        // доли от базовой линии открытого пола (луч упёрся в башню/пандус)
-        if (std::isinf(us)) {
-          if (now() - final_phase_start >
-              rclcpp::Duration::from_seconds(us_wait_timeout_)) {
-            message = "no rear ultrasonic data in final approach";
-            return false;
-          }
-        } else {
-          const double baseline =
-            (us_baseline > 0.0) ? us_baseline : us_fallback_baseline_;
-          const double stop_thr =
-            std::max(us_stop_distance_, us_stop_ratio_ * baseline);
-          if (us <= stop_thr) {
-            stop_robot();
-            message = "docked successfully (rear us distance " +
-                      std::to_string(us).substr(0, 4) + " m)";
-            RCLCPP_INFO(get_logger(), "Docking: %s", message.c_str());
-            return true;
-          }
-        }
-        // Страховка: финиш по УЗ не сработал — ограничиваем реверс
-        double rx = 0.0, ry = 0.0, ryaw = 0.0;
-        if (have_final_start && current_pose(fixed_frame, rx, ry, ryaw) &&
-            std::hypot(rx - final_start_x, ry - final_start_y) >
-              final_max_reverse_dist_) {
-          message = "final approach overrun without us trigger";
-          return false;
-        }
-        cmd.linear.x = -servo_linear_vel_;
-        cmd.angular.z = 0.0;
-      }
 
-      cmd_vel_pub_->publish(cmd);
-      rate.sleep();
+            auto debug_msg = cv_bridge::CvImage(std_msgs::msg::Header(), "bgr8", debug_img).toImageMsg();
+            debug_msg->header = rgb_msg->header;
+            debug_img_pub_->publish(*debug_msg);
+
+        } catch (const cv_bridge::Exception& e) {
+            RCLCPP_ERROR(this->get_logger(), "cv_bridge exception: %s", e.what());
+        }
     }
 
-    message = "ros shutdown during docking";
-    return false;
-  }
+    void controlLoop() {
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        geometry_msgs::msg::Twist cmd;
+        
+        double docking_speed = this->get_parameter("docking_speed").as_double();
+        double kp_x = this->get_parameter("kp_lateral").as_double();
+        double kp_yaw = this->get_parameter("kp_angular").as_double();
+        double max_w = this->get_parameter("max_angular_speed").as_double();
+        double x_tol = this->get_parameter("align_x_tol_m").as_double();
+        double yaw_tol = this->get_parameter("align_yaw_tol_rad").as_double();
+        double target_dist = this->get_parameter("target_distance_m").as_double();
+        
+        double pitch_thresh = this->get_parameter("imu_pitch_threshold").as_double();
+        double flat_tol = this->get_parameter("imu_flat_tolerance").as_double();
+        double flat_time_req = this->get_parameter("flat_time_required").as_double();
 
-  // --- Параметры ---
-  std::string service_name_, action_name_;
-  std::string charger_pose_topic_, image_topic_, camera_info_topic_;
-  std::string us_left_topic_, us_right_topic_, cmd_vel_topic_, debug_image_topic_;
-  std::string standoff_goal_topic_;
-  int marker_id_;
-  double marker_size_, fallback_fx_;
-  double ramp_offset_, standoff_dist_;
-  double charger_wait_timeout_, nav_server_wait_timeout_, nav_result_timeout_;
-  double servo_linear_vel_, servo_angular_gain_, servo_rate_, servo_timeout_;
-  double marker_acquire_timeout_, marker_lost_timeout_, marker_handoff_dist_;
-  bool use_marker_pose_;
-  double servo_bearing_gain_, servo_orient_gain_, servo_max_angular_vel_;
-  double us_stop_distance_, us_stop_ratio_, us_fallback_baseline_;
-  double us_emergency_distance_, us_wait_timeout_, final_max_reverse_dist_;
-  bool publish_debug_image_;
-  std::string base_frame_;
-  bool marker_search_enabled_;
-  double marker_search_angle_, marker_search_angular_vel_;
+        switch (current_state_) {
+            case State::IDLE:
+                return;
+                
+            case State::SEARCHING: {
+                if (marker_detected_ && marker_z_ > 0.0) {
+                    setState(State::ALIGNING);
+                }
+                break;
+            }
+                
+            case State::ALIGNING: {
+                if (!marker_detected_ || marker_z_ <= 0.0) {
+                    missed_frames_count_++;
+                    if (missed_frames_count_ > MAX_MISSED_FRAMES) {
+                        RCLCPP_WARN(this->get_logger(), "Marker lost for %d frames. Aborting alignment.", missed_frames_count_);
+                        stopRobot();
+                        setState(State::SEARCHING);
+                        missed_frames_count_ = 0;
+                    }
+                    break; // Не прерываем цикл полностью, даем шанс на восстановление (cmd останется 0)
+                }
+                
+                // Если маркер виден, сбрасываем счетчик
+                missed_frames_count_ = 0;
+                
+                cmd.linear.x = docking_speed;
+                cmd.angular.z = kp_x * marker_x_ + kp_yaw * marker_yaw_;
+                
+                if (cmd.angular.z > max_w) cmd.angular.z = max_w;
+                if (cmd.angular.z < -max_w) cmd.angular.z = -max_w;
+                
+                if (std::abs(marker_x_) < x_tol && std::abs(marker_yaw_) < yaw_tol && marker_z_ < target_dist) {
+                    setState(State::DOCKING);
+                }
+                break;
+            }
+                
+            case State::DOCKING: { // ФИГУРНЫЕ СКОБКИ ОБЯЗАТЕЛЬНЫ для объявления переменных внутри case
+                cmd.linear.x = docking_speed;
+                if (marker_detected_ && marker_z_ > 0.0) {
+                    cmd.angular.z = kp_yaw * marker_yaw_ * 0.5; // Очень мягкая коррекция
+                } else {
+                    cmd.angular.z = 0.0;
+                }
+                
+                double pitch_diff = current_pitch_ - start_pitch_;
+                
+                if (!ramp_detected_ && std::abs(pitch_diff) > pitch_thresh) {
+                    ramp_detected_ = true;
+                    ramp_start_time_ = this->now();
+                    RCLCPP_INFO(this->get_logger(), "IMU: Ramp detected! Pitch diff: %.3f rad", pitch_diff);
+                }
+                
+                if (ramp_detected_) {
+                    if (std::abs(pitch_diff) < flat_tol) {
+                        if (last_flat_time_.seconds() == 0) {
+                            last_flat_time_ = this->now();
+                            RCLCPP_INFO(this->get_logger(), "IMU: Pitch returned to baseline, starting flat timer...");
+                        }
+                        
+                        double time_flat = (this->now() - last_flat_time_).seconds();
+                        if (time_flat > flat_time_req) {
+                            setState(State::DONE);
+                            RCLCPP_INFO(this->get_logger(), "IMU: Reached the top! Pitch stable at %.3f rad for %.1f sec",
+                                        current_pitch_, time_flat);
+                        }
+                    } else {
+                        if (last_flat_time_.seconds() != 0) {
+                            RCLCPP_INFO(this->get_logger(), "IMU: Pitch deviated (%.3f rad), resetting flat timer", pitch_diff);
+                        }
+                        last_flat_time_ = rclcpp::Time(0, 0, this->get_clock()->get_clock_type());
+                    }
+                }
+                break;
+            } // КОНЕЦ БЛОКА DOCKING
+                
+            case State::DONE:
+                break;
+        }
 
-  // --- ROS интерфейсы ---
-  rclcpp::CallbackGroup::SharedPtr cb_group_;
-  std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
-  std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
-  rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
-  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr debug_img_pub_;
-  rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr standoff_goal_pub_;
-  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr charger_pose_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr us_left_sub_, us_right_sub_;
-  rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr dock_srv_;
-  rclcpp_action::Client<NavigateToPose>::SharedPtr nav_client_;
+        if (current_state_ == State::DONE) {
+            stopRobot();
+        } else {
+            cmd_vel_pub_->publish(cmd);
+        }
+    }
 
-  // --- Состояние (защищено mutex_) ---
-  mutable std::mutex mutex_;
-  geometry_msgs::msg::PoseStamped charger_pose_;
-  bool have_charger_pose_ = false;
-  sensor_msgs::msg::Image::SharedPtr last_image_;
-  double fx_ = 466.0;
-  cv::Mat camera_matrix_, dist_coeffs_;
-  bool have_camera_info_ = false;
-  float us_range_[2] = {std::numeric_limits<float>::infinity(),
-                        std::numeric_limits<float>::infinity()};
-  rclcpp::Time us_stamp_[2];
-
-  std::atomic<bool> active_{false};
-
-  cv::Ptr<cv::aruco::Dictionary> aruco_dict_ =
-    cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50);
-  cv::Ptr<cv::aruco::DetectorParameters> aruco_params_ =
-    cv::aruco::DetectorParameters::create();
+    void stopRobot() {
+        geometry_msgs::msg::Twist cmd;
+        cmd.linear.x = 0.0;
+        cmd.angular.z = 0.0;
+        cmd_vel_pub_->publish(cmd);
+    }
 };
 
-}  // namespace autonomous_navigation
-
-int main(int argc, char ** argv)
-{
-  rclcpp::init(argc, argv);
-  auto node = std::make_shared<autonomous_navigation::DockController>();
-  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 4);
-  executor.add_node(node);
-  executor.spin();
-  rclcpp::shutdown();
-  return 0;
+int main(int argc, char** argv) {
+    rclcpp::init(argc, argv);
+    rclcpp::spin(std::make_shared<ChargingDockNode>());
+    rclcpp::shutdown();
+    return 0;
 }

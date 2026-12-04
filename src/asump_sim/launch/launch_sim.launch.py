@@ -98,7 +98,7 @@ def generate_launch_description():
             '-x', '1.5', #'-4.5', 
             '-y', '-4.5', #'-8.5',
             '-z', '0.3',
-            '-Y', '1.96', #'-1.5708',
+            '-Y', '1.5708', #'-1.5708',
             '-allow_renaming', 'false'
         ],
         output='screen'
